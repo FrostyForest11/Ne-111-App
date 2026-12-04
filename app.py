@@ -301,7 +301,7 @@ EXAMPLE_B64 = (
 EXAMPLE_TITLE = "Line chart graph 2.png"
 EXAMPLE_URL = "https://commons.wikimedia.org/wiki/File:Line_chart_graph_2.png"
 # Fill in from the Commons file page, e.g. "by Jane Doe, CC BY-SA 4.0". Shown in the credit line.
-EXAMPLE_AUTHOR_LICENCE = ""
+EXAMPLE_AUTHOR_LICENCE = "This file is licensed under the Creative Commons Attribution-Share Alike 4.0 International license."
 
 EX_X0, EX_XSTEP = 44.006, 24.834     # pixel column of week 0 (the y-axis) and pixels per week
 EX_Y0, EX_YSTEP = 232.395, 0.9927    # pixel row of value 0 (the x-axis) and pixels per dollar
