@@ -7,7 +7,7 @@ Flow:  1 Upload  ->  2 Calibrate (P1, P2, P3)  ->  3 Add points  ->  4 Download
 * P1/P2/P3 are labelled on the image with their typed values; data points are numbered
   to match the rows of the data table.
 * Magnifier lens with crosshair (mouse, touch, keyboard) combined with whole-image zoom.
-* Quick interactive tutorial (exit at any time) and a Help tab.
+* Quick interactive tutorial (exit at any time) and a collapsible Help section at the bottom.
 * Linear/log axes, rotated scans (3-point affine calibration), several datasets,
   live editable table, CSV download.
 
@@ -27,6 +27,7 @@ The image area is a small custom Streamlit component whose HTML/JS is embedded b
 """
 
 import base64
+import colorsys
 import csv
 import html
 import io
@@ -301,7 +302,7 @@ EXAMPLE_B64 = (
 EXAMPLE_TITLE = "Line chart graph 2.png"
 EXAMPLE_URL = "https://commons.wikimedia.org/wiki/File:Line_chart_graph_2.png"
 # Fill in from the Commons file page, e.g. "by Jane Doe, CC BY-SA 4.0". Shown in the credit line.
-EXAMPLE_AUTHOR_LICENCE = "This file is licensed under the Creative Commons Attribution-Share Alike 4.0 International license."
+EXAMPLE_AUTHOR_LICENCE = ""
 
 EX_X0, EX_XSTEP = 44.006, 24.834     # pixel column of week 0 (the y-axis) and pixels per week
 EX_Y0, EX_YSTEP = 232.395, 0.9927    # pixel row of value 0 (the x-axis) and pixels per dollar
@@ -703,6 +704,25 @@ def bump():
     ss.nclicks += 1
 
 
+def contrast_on_white(hex_colour):
+    c = [int(hex_colour[k:k + 2], 16) / 255 for k in (1, 3, 5)]
+    c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+    return 1.05 / (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] + 0.05)
+
+
+def dataset_color(i):
+    """A different colour for every dataset: the fixed palette first, then generated hues."""
+    if i < len(PALETTE):
+        return PALETTE[i]
+    hue, val = (i * 0.61803398875) % 1.0, 0.72
+    while True:
+        r, g, b = colorsys.hsv_to_rgb(hue, 0.85, val)
+        hex_colour = "#%02X%02X%02X" % (round(r * 255), round(g * 255), round(b * 255))
+        if contrast_on_white(hex_colour) >= 3.0 or val <= 0.3:
+            return hex_colour
+        val -= 0.04
+
+
 def new_dataset(name=None):
     i = ss.ds_counter
     ss.ds_counter += 1
@@ -710,7 +730,7 @@ def new_dataset(name=None):
         {
             "id": i,
             "name": name or f"Dataset {i + 1}",
-            "color": PALETTE[i % len(PALETTE)],
+            "color": dataset_color(i),
             "shape": i % len(SHAPES),
             "points": [],  # stored in ORIGINAL image pixel coordinates
         }
@@ -950,7 +970,7 @@ TUT_STEPS = [
 This short tutorial uses a sample chart: Kenya's savings over seven weeks.
 
 - **Leave at any time** with the *Exit tutorial* button. Nothing you have done is lost.
-- Follow along in the **Digitizer** tab. Settings are in the sidebar.
+- Follow along on this page. Settings are in the sidebar and the image is below this panel.
 - Move through the steps with **Next** and **Back**.
 """,
     },
@@ -1093,7 +1113,7 @@ head_l, head_r = st.columns([4, 1])
 head_l.title("Plot Digitizer")
 if not ss.tut_on:
     head_r.button("Start quick tutorial", on_click=cb_tut_start, key="tut_start")
-note("Turn a picture of a graph into x-y data.")
+note("Turn a picture of a graph into x-y data. Help and FAQ are at the bottom of the page.")
 
 with st.sidebar:
     st.header("1. Image")
@@ -1190,15 +1210,25 @@ def legend_markdown():
 
 
 def build_csv(calib):
+    """
+    Layout required by the project description (one pair of columns per dataset):
+      row 1: dataset names (name above the x column, blank above the y column)
+      row 2: x-axis name, y-axis name, repeated for each dataset
+      row 3+: the x and y values of each clicked point
+    Datasets with fewer points leave blank cells at the bottom of their columns.
+    """
+    xl = (xlabel or "").strip() or "x"
+    yl = (ylabel or "").strip() or "y"
     cols = []
-    for d in ss.datasets:
+    for i, d in enumerate(ss.datasets):
+        name = d["name"].strip() or f"Dataset {i + 1}"
         vals = [calib.to_data(px, py) for px, py in d["points"]] if calib is not None else []
-        cols.append((d["name"], vals))
+        cols.append((name, vals))
     n = max((len(v) for _, v in cols), default=0)
     buf = io.StringIO()
-    w = csv.writer(buf)
+    w = csv.writer(buf, lineterminator="\n")
     w.writerow([c for name, _ in cols for c in (name, "")])
-    w.writerow([c for _ in cols for c in (xlabel, ylabel)])
+    w.writerow([c for _ in cols for c in (xl, yl)])
     for i in range(n):
         row = []
         for _, vals in cols:
@@ -1405,6 +1435,17 @@ def render_digitizer():
             bump()
             st.rerun()
 
+        # Several datasets: also show them side by side, laid out like the CSV file (read-only)
+        with_points = [(i, d) for i, d in enumerate(ss.datasets) if d["points"]]
+        if len(with_points) > 1:
+            st.markdown("**All datasets, laid out like the CSV file** (read-only; edit them one at a time above)")
+            cols = {}
+            for i, d in with_points:
+                vals = [calib.to_data(px, py) for px, py in d["points"]]
+                cols[f"{i + 1}. {d['name']}: {xl}"] = pd.Series([v[0] for v in vals])
+                cols[f"{i + 1}. {d['name']}: {yl}"] = pd.Series([v[1] for v in vals])
+            st.dataframe(pd.DataFrame(cols), hide_index=True)
+
     st.download_button(
         "Download CSV file",
         data=build_csv(calib),
@@ -1470,7 +1511,7 @@ def render_digitizer():
 
 
 # ----------------------------------------------------------------------------
-# Help tab
+# Help (collapsible, at the bottom of the page)
 # ----------------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
 def example_guide_png():
@@ -1517,142 +1558,92 @@ def example_guide_png():
 
 
 def render_help():
-    st.header("Help")
-    if not ss.tut_on:
-        st.button("Start quick tutorial", on_click=cb_tut_start, key="tut_start_help")
-        note("The tutorial walks through naming axes, labelling and changing points, datasets, zoom and download. You can exit at any time.")
+    """Condensed help, collapsed by default, at the bottom of the page."""
+    st.divider()
+    with st.expander("Help and FAQ"):
+        st.markdown(
+            """
+**Quick start**
+1. Upload a graph image (sidebar, step 1), or press **Load example chart**.
+2. Name the axes and choose Linear or Log (step 2).
+3. Select **P1, P2, P3** on the image, then type their values (step 3).
+4. Select points on the curve. **Add new dataset** gives you another line (step 4).
+5. Press **Download CSV file** under the data table.
 
-    st.subheader("The basics")
-    st.markdown(
-        """
-1. **Upload** a graph image (sidebar, step 1), or press **Load example chart**.
-2. **Name the axes** and pick Linear or Log (sidebar, step 2).
-3. **Calibrate:** select **P1, P2, P3** on the image, then type their values (sidebar, step 3).
-4. **Add points:** select points on the curve. Use *Add new dataset* for more lines.
-5. **Download CSV file** under the data table.
-"""
-    )
+**Calibration**
 
-    st.subheader("Calibration")
-    st.markdown(
-        """
-| Point | Where to select it | Type in the sidebar |
+| Point | Select it at | Type in the sidebar |
 |---|---|---|
-| **P1 Origin** | Any spot with known x and y, such as where the axes cross | P1 x value and y value |
-| **P2 X-axis point** | Same horizontal line as P1, away from P1 | P2 x value (y equals P1's) |
-| **P3 Y-axis point** | Same vertical line as P1, away from P1 | P3 y value (x equals P1's) |
+| **P1 Origin** | Any spot with known x and y, such as where the axes cross | x and y value |
+| **P2 X-axis point** | Same horizontal line as P1, away from it | x value (y equals P1's) |
+| **P3 Y-axis point** | Same vertical line as P1, away from it | y value (x equals P1's) |
 
-Choose points that are far apart. Retype any value at any time and the data updates. On a rotated
-scan, select the points along the tilted axes or gridlines; the tilt is corrected automatically.
-On a **log axis**, calibration values and table values must be greater than 0.
-"""
-    )
+Choose points far apart. Retype a value any time and the data updates. On a rotated scan, select the
+points along the tilted axes; the tilt is corrected automatically. On a **log axis**, calibration and
+table values must be greater than 0.
 
-    st.subheader("Magnifier and zoom")
-    st.markdown(
-        """
-- **Turn magnifier on** shows a round lens with a crosshair. The spot at the centre of the crosshair is the spot selected.
+**Magnifier and zoom**
+- **Turn magnifier on** shows a round lens with a crosshair. The spot at its centre is the spot selected.
 - **Zoom** enlarges the whole image; sliders for moving the view appear when zoomed in.
-- **Mouse:** aim and click. **Touch:** press and drag (lens sits above your finger), lift to select.
-  **Keyboard:** Tab to the image, arrow keys to move (Shift for bigger steps), Enter to select.
+- Mouse: aim and click. Touch: press, drag, lift. Keyboard: Tab to the image, arrow keys (Shift for
+  bigger steps), Enter to select.
 """
-    )
-
-    st.subheader("Example chart")
-    st.markdown(
-        "Press **Load example chart** to try the app. Select the points below in this order: "
-        "P1, P2, P3, then the seven data points."
-    )
-    st.image(example_guide_png())
-    note("The example chart with the points to select: P1, P2 and P3 for calibration, then data points 1 to 7.")
-    st.table(
-        pd.DataFrame(
-            {
-                "Point": ["P1 Origin", "P2 X-axis point", "P3 Y-axis point"],
-                "Select it where": [
-                    "the two axis lines cross",
-                    "the week 7 gridline meets the x-axis",
-                    "the 175 gridline meets the y-axis",
-                ],
-                "Type in the sidebar": ["x = 0, y = 0", "x = 7", "y = 175"],
-            }
-        ).set_index("Point")
-    )
-    st.table(
-        pd.DataFrame(
-            {
-                "Point #": list(range(1, len(EX_POINTS) + 1)),
-                "Week should be about": [wk for wk, _ in EX_POINTS],
-                "Savings should be about": [val for _, val in EX_POINTS],
-            }
-        ).set_index("Point #")
-    )
-    note("Point 1 sits between the 0 and 25 gridlines, so its value (about 12.5) is judged from its position.")
-    st.markdown(example_credit_md())
-
-    st.subheader("FAQ")
-    with st.expander("The Download button is greyed out."):
-        st.write(
-            "It needs finished calibration (P1, P2, P3 selected and valid values typed) and at least "
-            "one data point."
-        )
-    with st.expander("My values look wrong."):
-        st.write(
-            "Check each typed calibration value against the graph, check each axis is Linear or Log "
-            "correctly, and check P2 and P3 really sit on the same horizontal and vertical lines as P1. "
-            "Then restart calibration and use the magnifier to place each point."
-        )
-    with st.expander("I selected the wrong spot."):
-        st.write(
-            "Use *Undo last calibration point* or *Undo last point*, or edit or delete the row in the data table."
-        )
-    with st.expander("How do I digitize several lines?"):
-        st.write(
-            "Press *Add new dataset* in the sidebar and name it. Open any dataset's section and press "
-            "*Add points to this dataset* to switch back to it."
-        )
-    with st.expander("What does the CSV look like?"):
-        st.code("Dataset 1,,Dataset 2,\nWeek,Savings ($),Week,Savings ($)\n1,12.5,1,20\n2,50,2,35", language="text")
-        st.write("Datasets with fewer points leave blank cells at the bottom of their columns.")
-    with st.expander("Is my work saved?"):
-        st.write("Only for your current browser session. Download your CSV before you leave.")
-    with st.expander("Which file types work?"):
-        st.write(
-            "PNG, JPG, GIF, TIFF and BMP, in colour or greyscale. Multi-page TIFF and animated GIF files use "
-            "the first page or frame."
         )
 
-    st.subheader("Accessibility")
-    st.markdown(
-        """
-Designed to meet **WCAG 2.2 level AA** where the app controls it:
+        st.markdown("**Example chart:** press **Load example chart**, then select the points below in order.")
+        st.image(example_guide_png(), width=480)
+        note("The example chart with P1, P2 and P3 for calibration, then data points 1 to 7.")
+        st.table(
+            pd.DataFrame(
+                {
+                    "Point #": list(range(1, len(EX_POINTS) + 1)),
+                    "Week should be about": [wk for wk, _ in EX_POINTS],
+                    "Savings should be about": [val for _, val in EX_POINTS],
+                }
+            ).set_index("Point #")
+        )
+        st.markdown(
+            "P1 is where the two axis lines cross, P2 is where the week 7 gridline meets the x-axis, and P3 is "
+            "where the 175 gridline meets the y-axis. Point 1 sits between the 0 and 25 gridlines, so its "
+            "value is judged from its position."
+        )
+        st.markdown(example_credit_md())
 
-- **Not by colour alone:** datasets differ by marker shape and appear in a text legend; instructions
-  never depend on colour.
-- **Contrast:** dataset colours have at least 3:1 contrast on white; markers have white and black
-  outlines; helper text uses full-contrast body text.
-- **Labels and messages:** every control has a visible label; messages explain how to fix problems.
-- **Keyboard:** all controls work by keyboard. The image can be focused with Tab and operated with
-  arrow keys and Enter. *More tools* has typed-number alternatives.
-- **Text equivalents:** the legend, data table, calibration details and live pointer readout carry
-  the same information as the markers on the image.
-- **Links** say where they go and that they open in a new tab.
-
-**Known limits:** the app is built on Streamlit, whose built-in widgets set some accessibility
-behaviour. The graph itself is a picture, so a screen reader hears a summary and the live readout, not
-the graph's visual content. If you find a barrier, please tell the course instructor.
+        st.markdown(
+            """
+**FAQ**
+- **Download is greyed out.** It needs finished calibration (P1–P3 selected, valid values typed) and at least one point.
+- **Values look wrong.** Check the typed calibration values, the Linear/Log choice, and that P2 and P3 sit on the same
+  horizontal and vertical lines as P1. Restart calibration and use the magnifier.
+- **I selected the wrong spot.** Use *Undo last calibration point* or *Undo last point*, or edit or delete the table row.
+- **Several lines?** Press *Add new dataset*. Open a dataset's section and press *Add points to this dataset* to switch to it.
+- **Is my work saved?** Only for this browser session. Download your CSV before you leave.
+- **File types?** PNG, JPG, GIF, TIFF and BMP, in colour or greyscale. Multi-page files use the first page.
+- **CSV layout:**
 """
-    )
+        )
+        st.code(
+            "Dataset 1,,Dataset 2,\nWeek,Savings ($),Week,Savings ($)\n1,12.5,1,20\n2,50,2,35",
+            language="text",
+        )
+
+        st.markdown(
+            """
+**Accessibility** (WCAG 2.2 AA where the app controls it)
+- Colour is never the only cue: datasets also differ by marker shape and appear in a text legend.
+- Dataset colours have at least 3:1 contrast on white; markers have white and black outlines; helper text is full contrast.
+- Every control has a visible label. All controls work by keyboard, including the image (Tab, arrow keys, Enter), and
+  *More tools* has typed-number alternatives.
+- Known limits: Streamlit's own widgets set some accessibility behaviour, and a screen reader hears a summary of the graph
+  image, not its visual content. Please report any barrier to the course instructor.
+"""
+        )
 
 
 # ----------------------------------------------------------------------------
-# Page layout: single page, two tabs (tutorial panel appears above them when active)
+# Page layout: ONE page (no tabs, no extra pages). Tutorial panel appears on top when active.
 # ----------------------------------------------------------------------------
 if ss.tut_on:
     render_tutorial()
-
-tab_app, tab_help = st.tabs(["Digitizer", "Help"])
-with tab_app:
-    render_digitizer()
-with tab_help:
-    render_help()
+render_digitizer()
+render_help()
