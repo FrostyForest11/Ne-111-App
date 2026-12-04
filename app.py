@@ -1,38 +1,36 @@
 """
-NE111 Term Project - Plot Digitizer (Streamlit)
+NE111 Term Project - Plot Digitizer (Streamlit, single file)
 
-Workflow
---------
-1. Upload an image of a graph (png, jpg, gif, tiff, bmp; colour or greyscale).
-2. Select 3 calibration points on the image (Point 1 = origin / reference point,
-   Point 2 = a point on the X-axis, Point 3 = a point on the Y-axis) and type their
-   true values in the sidebar. The 3-point affine calibration handles rotated scans.
-   Linear and log axes (including semi-log) are supported.
-3. Select points on the graph to digitize data. Each dataset has its own colour AND
-   its own marker shape (so colour is never the only way to tell datasets apart).
-4. Edit points in the live table, zoom/pan for precision, and download a CSV.
+Flow:  1 Upload  ->  2 Calibrate (P1, P2, P3)  ->  3 Add points  ->  4 Download
 
-Accessibility (WCAG 2.2 AA, where within the app's control)
------------------------------------------------------------
-* Colour is never the only cue: each dataset has a distinct marker shape + a text legend.
-* Colour palette chosen for >= 3:1 contrast against white; markers have white + black
-  halos so they stay visible on any image background.
-* Every control has a visible text label; no emoji-only or icon-only buttons.
-* Mouse-free alternatives to clicking on the image (typed pixel / data values).
-* Text equivalents for the image: calibration summary table, data table, legend, counts.
-* Status and error messages are written as text with instructions on how to fix them.
+Highlights
+* Sidebar is tiered: one tier for the calibration points, one tier per dataset.
+* Calibration points are labelled P1 / P2 / P3 on the image (with their typed values)
+  and use the same names as the sidebar inputs.
+* Data points are numbered on the image; the numbers match the rows of the data table.
+* Magnifier: a round lens with a crosshair follows the pointer (turn it on with a button).
+  Works with mouse, touch and keyboard (Tab to the image, arrow keys, Enter).
+* Linear / log axes, rotated scans (3-point affine calibration), multiple datasets,
+  live editable table, CSV download.
+* Accessibility (WCAG 2.2 AA where within the app's control): colour is never the only
+  cue (marker shapes + legend), high-contrast markers, visible labels, keyboard operation.
+
+The image area is a tiny custom Streamlit component whose HTML/JS is embedded below
+(LENS_HTML) and written to a temp folder at start-up, so no extra files are needed.
 """
 
+import base64
 import csv
 import html
 import io
-import math
+import pathlib
+import tempfile
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-from streamlit_image_coordinates import streamlit_image_coordinates
+import streamlit.components.v1 as components
+from PIL import Image, ImageOps
 
 st.set_page_config(page_title="Plot Digitizer", layout="wide")
 
@@ -50,23 +48,367 @@ PALETTE = [
 SHAPES = ["circle", "square", "triangle", "diamond", "inverted triangle", "hexagon"]
 SYMBOLS = ["●", "■", "▲", "◆", "▼", "⬢"]
 
-DISPLAY_W = 900
-CAL_LABELS = ["Origin (reference point)", "X-axis point", "Y-axis point"]
-CAL_SHORT = ["1 Origin", "2 X-axis", "3 Y-axis"]
+DISPLAY_W = 900       # on-screen width of the image area (CSS px, shrinks on small screens)
+MAX_NATIVE_W = 1800   # largest width of the image crop sent to the browser
+LENS_SIZE = 170       # magnifier diameter (CSS px)
 
-try:
-    FONT = ImageFont.load_default(size=16)
-except TypeError:  # very old Pillow
-    FONT = ImageFont.load_default()
+CAL_ROLE = ["Origin", "X-axis point", "Y-axis point"]
+CAL_NAME = ["P1", "P2", "P3"]
 
 ss = st.session_state
+
+
+# ----------------------------------------------------------------------------
+# Custom component: image canvas + magnifier lens (HTML/JS embedded)
+# ----------------------------------------------------------------------------
+LENS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Graph image</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent;
+               font-family: "Source Sans Pro", Arial, sans-serif; color: #31333F; }
+  body { padding: 6px; }
+  #wrap { position: relative; width: max-content; line-height: 0; outline: 1px solid #767676; }
+  canvas { display: block; }
+  #main { cursor: crosshair; }
+  #main:focus-visible { outline: 3px solid #005fcc; outline-offset: 3px; }
+  #ov, #lens { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #lens { display: none; border-radius: 50%; box-shadow: 0 2px 10px rgba(0,0,0,.55); }
+  #info { margin-top: 10px; font-size: 14px; line-height: 1.4; }
+  #readout { min-height: 2.8em; font-weight: 600; }
+  #help { font-size: 13px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden;
+        clip: rect(0 0 0 0); white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="main" tabindex="0" role="application" aria-describedby="help"></canvas>
+  <canvas id="ov" aria-hidden="true"></canvas>
+  <canvas id="lens" aria-hidden="true"></canvas>
+</div>
+<div id="info">
+  <div id="readout"></div>
+  <div id="help">Keyboard: press Tab to focus the image, move the crosshair with the arrow keys
+  (hold Shift for bigger steps) and press Enter to select a point.</div>
+</div>
+<div id="live" class="sr" role="status" aria-live="polite"></div>
+<script>
+(function () {
+  "use strict";
+  const main = document.getElementById("main"), ov = document.getElementById("ov"),
+        lens = document.getElementById("lens"), wrap = document.getElementById("wrap"),
+        info = document.getElementById("info"), readout = document.getElementById("readout"),
+        live = document.getElementById("live");
+  const mctx = main.getContext("2d"), octx = ov.getContext("2d"), lctx = lens.getContext("2d");
+
+  let A = null, img = null, imgSrc = "", cssW = 0, cssH = 0, dpr = 1, k = 1;
+  let cur = null, mode = "mouse", inside = false, counter = 0, lastH = 0, lastKey = "";
+
+  /* ---------- Streamlit component protocol ---------- */
+  function post(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+  }
+  function setHeight(h) { post("streamlit:setFrameHeight", { height: Math.ceil(h) }); }
+  function setValue(v) { post("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+
+  /* ---------- helpers ---------- */
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function fmt(v) {
+    if (!isFinite(v)) return "n/a";
+    const a = Math.abs(v);
+    if (a !== 0 && (a >= 1e6 || a < 1e-3)) return v.toExponential(4);
+    return String(Number(v.toPrecision(6)));
+  }
+  function toData(ox, oy) {
+    const c = A.calib, dx = ox - c.P0[0], dy = oy - c.P0[1];
+    const a = c.Ainv[0][0] * dx + c.Ainv[0][1] * dy;
+    const b = c.Ainv[1][0] * dx + c.Ainv[1][1] * dy;
+    let u = c.u0 + a * (c.u1 - c.u0), v = c.v0 + b * (c.v2 - c.v0);
+    if (c.xlog) u = Math.pow(10, u);
+    if (c.ylog) v = Math.pow(10, v);
+    return [u, v];
+  }
+  function fitHeight() {
+    const h = wrap.offsetHeight + info.offsetHeight + 26;
+    if (h !== lastH) { lastH = h; setHeight(h); }
+  }
+
+  /* ---------- drawing primitives ---------- */
+  function shapePath(ctx, kind, x, y, r) {
+    ctx.beginPath();
+    if (kind === "square") { ctx.rect(x - r, y - r, 2 * r, 2 * r); }
+    else if (kind === "triangle") {
+      ctx.moveTo(x, y - 1.2 * r); ctx.lineTo(x + 1.1 * r, y + 0.9 * r); ctx.lineTo(x - 1.1 * r, y + 0.9 * r); ctx.closePath();
+    } else if (kind === "inverted triangle") {
+      ctx.moveTo(x, y + 1.2 * r); ctx.lineTo(x + 1.1 * r, y - 0.9 * r); ctx.lineTo(x - 1.1 * r, y - 0.9 * r); ctx.closePath();
+    } else if (kind === "diamond") {
+      ctx.moveTo(x, y - 1.3 * r); ctx.lineTo(x + 1.3 * r, y); ctx.lineTo(x, y + 1.3 * r); ctx.lineTo(x - 1.3 * r, y); ctx.closePath();
+    } else if (kind === "hexagon") {
+      for (let i = 0; i < 6; i++) {
+        const ang = Math.PI / 3 * i;
+        const px = x + r * Math.cos(ang), py = y + r * Math.sin(ang);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    } else { ctx.arc(x, y, r, 0, 2 * Math.PI); }
+  }
+  function drawMarker(ctx, kind, x, y, r, color) {
+    [[r + 3, "#ffffff"], [r + 1.5, "#000000"], [r, color]].forEach(function (s) {
+      shapePath(ctx, kind, x, y, s[0]); ctx.fillStyle = s[1]; ctx.fill();
+    });
+  }
+  function drawLabel(ctx, text, x, y, maxW, maxH, border, up) {
+    ctx.font = "bold 12px Arial, sans-serif";
+    const w = Math.ceil(ctx.measureText(text).width) + 8, h = 17;
+    let bx = x + 9, by = up ? y - 9 - h : y + 9;
+    if (bx + w > maxW) bx = x - 9 - w;
+    if (by + h > maxH) by = y - 9 - h;
+    if (by < 0) by = y + 9;
+    if (bx < 0) bx = 0;
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(bx, by, w, h);
+    ctx.lineWidth = 2; ctx.strokeStyle = border || "#000000"; ctx.strokeRect(bx, by, w, h);
+    ctx.fillStyle = "#000000"; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+    ctx.fillText(text, bx + 4, by + h / 2 + 0.5);
+  }
+  function drawCal(ctx, x, y, label, maxW, maxH) {
+    [[5, "#ffffff"], [2, "#000000"]].forEach(function (s) {
+      ctx.lineWidth = s[0]; ctx.strokeStyle = s[1]; ctx.beginPath();
+      ctx.moveTo(x - 12, y); ctx.lineTo(x + 12, y); ctx.moveTo(x, y - 12); ctx.lineTo(x, y + 12); ctx.stroke();
+    });
+    drawLabel(ctx, label, x, y, maxW, maxH, "#000000", false);
+  }
+  function drawMarkers(ctx, tf, maxW, maxH) {
+    (A.markers || []).forEach(function (m) {
+      const p = tf(m.x, m.y);
+      if (p[0] < -30 || p[1] < -30 || p[0] > maxW + 30 || p[1] > maxH + 30) return;
+      drawMarker(ctx, m.shape, p[0], p[1], 6, m.color);
+      if (A.show_numbers) drawLabel(ctx, String(m.n), p[0], p[1], maxW, maxH, m.color, true);
+    });
+    (A.cal || []).forEach(function (c) {
+      const p = tf(c.x, c.y);
+      if (p[0] < -30 || p[1] < -30 || p[0] > maxW + 30 || p[1] > maxH + 30) return;
+      drawCal(ctx, p[0], p[1], c.label, maxW, maxH);
+    });
+  }
+
+  /* ---------- layers ---------- */
+  function layout() {
+    if (!img || !A || !img.naturalWidth) return false;
+    const avail = Math.max(160, document.documentElement.clientWidth - 14);
+    let w = Math.min(avail, A.display_w || img.naturalWidth);
+    let h = w * img.naturalHeight / img.naturalWidth;
+    if (h > 1100) { w = w * 1100 / h; h = 1100; }
+    w = Math.round(w); h = Math.round(h);
+    dpr = window.devicePixelRatio || 1;
+    const key = [w, h, dpr, A.lens_size].join("/");
+    if (key !== lastKey) {
+      lastKey = key; cssW = w; cssH = h; cur = null;
+      [main, ov].forEach(function (c) {
+        c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+        c.style.width = w + "px"; c.style.height = h + "px";
+      });
+      lens.width = Math.round(A.lens_size * dpr); lens.height = Math.round(A.lens_size * dpr);
+      lens.style.width = A.lens_size + "px"; lens.style.height = A.lens_size + "px";
+    }
+    k = cssW / img.naturalWidth;
+    return true;
+  }
+  function drawMain() {
+    if (!img || !A) return;
+    mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    mctx.clearRect(0, 0, cssW, cssH);
+    mctx.imageSmoothingEnabled = true; mctx.imageSmoothingQuality = "high";
+    mctx.drawImage(img, 0, 0, cssW, cssH);
+    drawMarkers(mctx, function (x, y) { return [x * k, y * k]; }, cssW, cssH);
+    main.setAttribute("aria-label", A.aria || "Graph image");
+    main.style.cursor = A.lens_on ? "none" : "crosshair";
+    main.style.touchAction = A.lens_on ? "none" : "auto";
+  }
+  function isVisible() { return cur && (mode !== "mouse" || inside); }
+  function drawOverlay() {
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.clearRect(0, 0, cssW, cssH);
+    if (!isVisible() || !(A.lens_on || mode === "key")) return;
+    const g = 5, len = 14;
+    [[5, "#ffffff"], [2, "#000000"]].forEach(function (s) {
+      octx.lineWidth = s[0]; octx.strokeStyle = s[1]; octx.beginPath();
+      octx.moveTo(cur.x - g - len, cur.y); octx.lineTo(cur.x - g, cur.y);
+      octx.moveTo(cur.x + g, cur.y); octx.lineTo(cur.x + g + len, cur.y);
+      octx.moveTo(cur.x, cur.y - g - len); octx.lineTo(cur.x, cur.y - g);
+      octx.moveTo(cur.x, cur.y + g); octx.lineTo(cur.x, cur.y + g + len);
+      octx.stroke();
+    });
+  }
+  function drawLens() {
+    if (!A.lens_on || !isVisible()) { lens.style.display = "none"; return; }
+    const L = A.lens_size, M = A.mag, c = L / 2;
+    lens.style.display = "block";
+    lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    lctx.clearRect(0, 0, L, L);
+    lctx.save();
+    lctx.beginPath(); lctx.arc(c, c, c, 0, 2 * Math.PI); lctx.clip();
+    lctx.fillStyle = "#ffffff"; lctx.fillRect(0, 0, L, L);
+    const ox = cur.x - L / (2 * M), oy = cur.y - L / (2 * M);
+    lctx.imageSmoothingEnabled = (M * k) < 3;   /* crisp pixels when strongly magnified */
+    lctx.drawImage(img, ox / k, oy / k, L / (M * k), L / (M * k), 0, 0, L, L);
+    drawMarkers(lctx, function (x, y) { return [(x * k - ox) * M, (y * k - oy) * M]; }, L, L);
+    const gap = 6;
+    [[5, "#ffffff"], [2, "#000000"]].forEach(function (s) {
+      lctx.lineWidth = s[0]; lctx.strokeStyle = s[1]; lctx.beginPath();
+      lctx.moveTo(0, c); lctx.lineTo(c - gap, c); lctx.moveTo(c + gap, c); lctx.lineTo(L, c);
+      lctx.moveTo(c, 0); lctx.lineTo(c, c - gap); lctx.moveTo(c, c + gap); lctx.lineTo(c, L);
+      lctx.stroke();
+    });
+    lctx.restore();
+    lctx.beginPath(); lctx.arc(c, c, c - 1.5, 0, 2 * Math.PI);
+    lctx.lineWidth = 3; lctx.strokeStyle = "#ffffff"; lctx.stroke();
+    lctx.beginPath(); lctx.arc(c, c, c - 3, 0, 2 * Math.PI);
+    lctx.lineWidth = 1.5; lctx.strokeStyle = "#000000"; lctx.stroke();
+    let lx = cur.x - c, ly = cur.y - c;
+    if (mode === "touch") ly -= L * 0.85;          /* keep the finger from covering the lens */
+    lx = Math.max(0, Math.min(cssW - L, lx)); ly = Math.max(0, Math.min(cssH - L, ly));
+    lens.style.left = lx + "px"; lens.style.top = ly + "px";
+  }
+  function updateReadout() {
+    if (!cur) {
+      readout.textContent = "Move the pointer over the image to see its position" +
+        (A && A.calib ? " and values." : ".");
+      return;
+    }
+    const col = A.left + (cur.x / k) / A.scale, row = A.top + (cur.y / k) / A.scale;
+    let t = "Pointer: column " + Math.round(col) + ", row " + Math.round(row) + " (image pixels)";
+    if (A.calib) { const d = toData(col, row); t += "  |  " + A.xlabel + " = " + fmt(d[0]) + ",  " + A.ylabel + " = " + fmt(d[1]); }
+    readout.textContent = t;
+  }
+  function refresh() { updateReadout(); drawOverlay(); drawLens(); fitHeight(); }
+
+  /* ---------- selecting a point ---------- */
+  function select(c) {
+    counter += 1;
+    setValue({ fx: c.x / cssW, fy: c.y / cssH, t: Date.now() + "-" + counter });
+  }
+  function posFrom(e) {
+    const r = main.getBoundingClientRect();
+    return { x: clamp(e.clientX - r.left, 0, cssW), y: clamp(e.clientY - r.top, 0, cssH) };
+  }
+
+  main.addEventListener("pointermove", function (e) {
+    if (!A) return;
+    if (e.pointerType === "touch") { if (!A.lens_on) return; mode = "touch"; } else { mode = "mouse"; }
+    cur = posFrom(e); inside = true; refresh();
+  });
+  main.addEventListener("pointerenter", function (e) { if (e.pointerType !== "touch") { mode = "mouse"; inside = true; } });
+  main.addEventListener("pointerleave", function (e) {
+    if (e.pointerType === "touch") return;
+    inside = false; refresh();
+  });
+  main.addEventListener("pointerdown", function (e) {
+    if (!A || !A.lens_on) return;
+    mode = e.pointerType === "touch" ? "touch" : "mouse";
+    cur = posFrom(e); inside = true;
+    try { main.setPointerCapture(e.pointerId); } catch (err) {}
+    refresh();
+  });
+  main.addEventListener("pointerup", function (e) {
+    if (!A || !A.lens_on) return;
+    if (e.pointerType !== "touch" && e.button !== 0) return;
+    cur = posFrom(e);
+    select(cur);
+    if (e.pointerType === "touch") { cur = null; inside = false; }
+    refresh();
+  });
+  main.addEventListener("click", function (e) {
+    if (!A || A.lens_on) return;
+    select(posFrom(e));
+  });
+  main.addEventListener("keydown", function (e) {
+    if (!A) return;
+    const step = e.shiftKey ? 10 : 1;
+    let dx = 0, dy = 0;
+    if (e.key === "ArrowLeft") dx = -step;
+    else if (e.key === "ArrowRight") dx = step;
+    else if (e.key === "ArrowUp") dy = -step;
+    else if (e.key === "ArrowDown") dy = step;
+    else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (!cur) cur = { x: cssW / 2, y: cssH / 2 };
+      mode = "key"; select(cur); refresh();
+      live.textContent = "Point selected. " + readout.textContent;
+      return;
+    } else { return; }
+    e.preventDefault();
+    mode = "key";
+    if (!cur) cur = { x: cssW / 2, y: cssH / 2 };
+    cur = { x: clamp(cur.x + dx, 0, cssW), y: clamp(cur.y + dy, 0, cssH) };
+    refresh();
+    live.textContent = readout.textContent;
+  });
+  main.addEventListener("focus", function () {
+    if (!A || !main.matches(":focus-visible")) return;
+    if (!cur) cur = { x: cssW / 2, y: cssH / 2 };
+    mode = "key"; refresh();
+  });
+  main.addEventListener("blur", function () {
+    if (mode === "key") { mode = "mouse"; inside = false; refresh(); }
+  });
+
+  /* ---------- render from Streamlit ---------- */
+  function redrawAll() { if (layout()) { drawMain(); refresh(); } }
+  function render(args) {
+    A = args;
+    if (A.image !== imgSrc) {
+      imgSrc = A.image; img = new Image();
+      img.onload = redrawAll; img.src = imgSrc;
+    } else if (img && img.complete) { redrawAll(); }
+  }
+  window.addEventListener("message", function (ev) {
+    const d = ev.data;
+    if (!d || d.type !== "streamlit:render") return;
+    if (d.theme && d.theme.textColor) document.body.style.color = d.theme.textColor;
+    render(d.args || {});
+  });
+  let lastW = 0;
+  new ResizeObserver(function () {
+    const w = document.documentElement.clientWidth;
+    if (w !== lastW) { lastW = w; if (img && A && img.complete) redrawAll(); }
+  }).observe(document.documentElement);
+
+  post("streamlit:componentReady", { apiVersion: 1 });
+  setHeight(60);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+@st.cache_resource
+def get_lens_component():
+    """Write the embedded component to a folder and declare it."""
+    folders = [
+        pathlib.Path(tempfile.gettempdir()) / "plot_digitizer_lens_v3",
+        pathlib.Path(__file__).resolve().parent / "_lens_component",
+    ]
+    for folder in folders:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / "index.html"
+            if not target.exists() or target.read_text(encoding="utf-8") != LENS_HTML:
+                target.write_text(LENS_HTML, encoding="utf-8")
+            return components.declare_component("plot_digitizer_lens", path=str(folder))
+        except Exception:
+            continue
+    raise RuntimeError("Could not create the image component folder.")
 
 
 # ----------------------------------------------------------------------------
 # State helpers
 # ----------------------------------------------------------------------------
 def bump():
-    """Changing this counter re-creates the image/table widgets (clears stale clicks)."""
+    """Changing this counter re-creates the data table widget (clears stale edits)."""
     ss.nclicks += 1
 
 
@@ -90,9 +432,12 @@ def init_state():
     ss.setdefault("cal", [])
     ss.setdefault("nclicks", 0)
     ss.setdefault("file_id", None)
+    ss.setdefault("file_name", "")
     ss.setdefault("image", None)
     ss.setdefault("active_idx", 0)
     ss.setdefault("new_ds_name", "")
+    ss.setdefault("lens_on", False)
+    ss.setdefault("last_t", None)
     if not ss.datasets:
         new_dataset()
 
@@ -114,24 +459,30 @@ def cb_add_dataset():
     bump()
 
 
-def cb_delete_dataset():
-    idx = ss.active_idx
-    ss.datasets.pop(idx)
-    if not ss.datasets:
-        new_dataset()
-    ss.active_idx = max(0, min(idx - 1, len(ss.datasets) - 1))
+def cb_select_dataset(i):
+    ss.active_idx = i
     bump()
 
 
-def cb_undo():
-    pts = ss.datasets[ss.active_idx]["points"]
+def cb_delete_dataset(i):
+    ss.datasets.pop(i)
+    if not ss.datasets:
+        new_dataset()
+    if i < ss.active_idx:
+        ss.active_idx -= 1
+    ss.active_idx = max(0, min(ss.active_idx, len(ss.datasets) - 1))
+    bump()
+
+
+def cb_undo(i):
+    pts = ss.datasets[i]["points"]
     if pts:
         pts.pop()
     bump()
 
 
-def cb_clear_points():
-    ss.datasets[ss.active_idx]["points"] = []
+def cb_clear_points(i):
+    ss.datasets[i]["points"] = []
     bump()
 
 
@@ -144,6 +495,10 @@ def cb_undo_cal():
     if ss.cal:
         ss.cal.pop()
     bump()
+
+
+def cb_toggle_lens():
+    ss.lens_on = not ss.lens_on
 
 
 # ----------------------------------------------------------------------------
@@ -176,45 +531,23 @@ def load_image(file) -> Image.Image:
     return img.convert("RGB")  # greyscale and colour both end up as RGB
 
 
-# ----------------------------------------------------------------------------
-# Marker drawing (shape + colour, with halo for contrast on any background)
-# ----------------------------------------------------------------------------
-def shape_points(kind, cx, cy, r):
-    if kind == "square":
-        return [(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)]
-    if kind == "triangle":
-        return [(cx, cy - 1.2 * r), (cx + 1.1 * r, cy + 0.9 * r), (cx - 1.1 * r, cy + 0.9 * r)]
-    if kind == "inverted triangle":
-        return [(cx, cy + 1.2 * r), (cx + 1.1 * r, cy - 0.9 * r), (cx - 1.1 * r, cy - 0.9 * r)]
-    if kind == "diamond":
-        return [(cx, cy - 1.3 * r), (cx + 1.3 * r, cy), (cx, cy + 1.3 * r), (cx - 1.3 * r, cy)]
-    if kind == "hexagon":
-        return [
-            (cx + r * math.cos(math.radians(60 * k)), cy + r * math.sin(math.radians(60 * k)))
-            for k in range(6)
-        ]
-    return None  # circle
-
-
-def draw_marker(draw, kind, cx, cy, r, color):
-    for size, fill in ((r + 3, "white"), (r + 1.5, "black"), (r, color)):
-        pts = shape_points(kind, cx, cy, size)
-        if pts is None:
-            draw.ellipse([cx - size, cy - size, cx + size, cy + size], fill=fill)
-        else:
-            draw.polygon(pts, fill=fill)
-
-
-def draw_cal_marker(draw, cx, cy, label):
-    """Crosshair with white halo + black core, plus a text label in a white box."""
-    for width, fill in ((6, "white"), (2, "black")):
-        draw.line([(cx - 12, cy), (cx + 12, cy)], fill=fill, width=width)
-        draw.line([(cx, cy - 12), (cx, cy + 12)], fill=fill, width=width)
-    bbox = draw.textbbox((cx + 10, cy + 8), label, font=FONT)
-    draw.rectangle(
-        [bbox[0] - 3, bbox[1] - 2, bbox[2] + 3, bbox[3] + 2], fill="white", outline="black"
-    )
-    draw.text((cx + 10, cy + 8), label, fill="black", font=FONT)
+def view_data_url(img, box):
+    """PNG data-URL of the cropped view (cached) and its native-px / original-px ratio."""
+    key = (ss.file_id, box)
+    if ss.get("view_key") == key:
+        return ss.view_url, ss.view_vs
+    left, top, right, bottom = box
+    crop = img.crop(box)
+    cw, ch = right - left, bottom - top
+    vs = 1.0
+    if cw > MAX_NATIVE_W:
+        vs = MAX_NATIVE_W / cw
+        crop = crop.resize((MAX_NATIVE_W, max(1, int(round(ch * vs)))), Image.LANCZOS)
+    buf = io.BytesIO()
+    crop.save(buf, "PNG")
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    ss.view_key, ss.view_url, ss.view_vs = key, url, vs
+    return url, vs
 
 
 # ----------------------------------------------------------------------------
@@ -230,19 +563,13 @@ def inv(u, is_log):
 
 def validate_calibration(x0, y0, x1, y2, xlog, ylog):
     if xlog and (x0 <= 0 or x1 <= 0):
-        return (
-            "Log x-axis: Point 1's x value and Point 2's x value must both be greater "
-            "than 0. Change them in the sidebar under 'Calibration values'."
-        )
+        return "Log x-axis: P1 x and P2 x must both be greater than 0 (sidebar, step 3)."
     if ylog and (y0 <= 0 or y2 <= 0):
-        return (
-            "Log y-axis: Point 1's y value and Point 3's y value must both be greater "
-            "than 0. Change them in the sidebar under 'Calibration values'."
-        )
+        return "Log y-axis: P1 y and P3 y must both be greater than 0 (sidebar, step 3)."
     if x1 == x0:
-        return "Point 2's x value must be different from Point 1's x value."
+        return "P2 x must be different from P1 x (sidebar, step 3)."
     if y2 == y0:
-        return "Point 3's y value must be different from Point 1's y value."
+        return "P3 y must be different from P1 y (sidebar, step 3)."
     return None
 
 
@@ -251,7 +578,7 @@ class Calibration:
     Pixel p = P0 + a*(P1-P0) + b*(P2-P0), where
       a = (u - u0)/(u1 - u0),  b = (v - v0)/(v2 - v0)
     and u, v are x, y (or log10 of them on log axes).
-    P0: Point 1 pixel, P1: Point 2 pixel, P2: Point 3 pixel.
+    P0, P1, P2 are the pixel positions of calibration points P1, P2, P3.
     Because the basis vectors are arbitrary, rotated scans work automatically.
     """
 
@@ -278,6 +605,15 @@ class Calibration:
         p = self.P0 + self.A @ np.array([a, b])
         return float(p[0]), float(p[1])
 
+    def to_json(self):
+        return {
+            "P0": self.P0.tolist(),
+            "Ainv": self.Ainv.tolist(),
+            "u0": float(self.u0), "u1": float(self.u1),
+            "v0": float(self.v0), "v2": float(self.v2),
+            "xlog": bool(self.xlog), "ylog": bool(self.ylog),
+        }
+
 
 # ----------------------------------------------------------------------------
 # Start-up
@@ -285,18 +621,15 @@ class Calibration:
 init_state()
 
 st.title("Plot Digitizer")
-st.write(
-    "Extract x-y data from an image of a graph. "
-    "New here? Open the **Help and FAQ** tab for step-by-step instructions."
-)
+st.caption("Turn a picture of a graph into x-y data.")
 
 # ----------------------------------------------------------------------------
-# Sidebar
+# Sidebar: one tier for calibration, one tier per dataset
 # ----------------------------------------------------------------------------
 with st.sidebar:
     st.header("1. Image")
     up = st.file_uploader(
-        "Upload a graph image (PNG, JPG, GIF, TIFF or BMP)",
+        "Upload a graph (PNG, JPG, GIF, TIFF, BMP)",
         type=["png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp"],
     )
     if up is not None:
@@ -312,98 +645,96 @@ with st.sidebar:
                 ss.image = None
 
     st.header("2. Axes")
-    xlabel = st.text_input("X-axis name (used as the CSV label)", value="x")
-    ylabel = st.text_input("Y-axis name (used as the CSV label)", value="y")
+    xlabel = st.text_input("X-axis name", value="x")
+    ylabel = st.text_input("Y-axis name", value="y")
     xscale = st.radio("X-axis scale", ["Linear", "Log"], horizontal=True)
     yscale = st.radio("Y-axis scale", ["Linear", "Log"], horizontal=True)
     xlog, ylog = xscale == "Log", yscale == "Log"
 
-    st.header("3. Calibration values")
-    st.write(
-        "First select 3 points on the image (see the instructions above the image). "
-        "Then type below what each point is worth on the graph's axes. "
-        "Tip: use gridline crossings or labelled tick marks that are far apart."
-    )
-
-    st.subheader("Point 1: Origin (reference point)")
-    st.caption("Any point whose x and y values you know. It does not have to be (0, 0).")
-    x0 = st.number_input(
-        "Point 1 (origin): x value", value=1.0 if xlog else 0.0, format="%g", key=f"x0_{xlog}"
-    )
-    y0 = st.number_input(
-        "Point 1 (origin): y value", value=1.0 if ylog else 0.0, format="%g", key=f"y0_{ylog}"
-    )
-
-    st.subheader("Point 2: X-axis point")
-    st.caption(
-        "A point on the same horizontal line as Point 1 (so it has the same y value), "
-        "away from Point 1 along the x-axis."
-    )
-    x1 = st.number_input(
-        "Point 2 (X-axis point): x value",
-        value=10.0 if xlog else 1.0,
-        format="%g",
-        key=f"x1_{xlog}",
-    )
-
-    st.subheader("Point 3: Y-axis point")
-    st.caption(
-        "A point on the same vertical line as Point 1 (so it has the same x value), "
-        "away from Point 1 along the y-axis."
-    )
-    y2 = st.number_input(
-        "Point 3 (Y-axis point): y value",
-        value=10.0 if ylog else 1.0,
-        format="%g",
-        key=f"y2_{ylog}",
-    )
-
-    st.button("Undo last calibration point", on_click=cb_undo_cal, disabled=not ss.cal)
-    st.button("Restart calibration", on_click=cb_reset_cal, disabled=not ss.cal)
+    st.header("3. Calibration")
+    with st.expander(f"Reference points P1, P2, P3 ({len(ss.cal)} of 3 selected)", expanded=True):
+        st.caption(
+            "Select P1, P2, P3 on the image in order, then type what each point is worth. "
+            "Far-apart gridline crossings work best."
+        )
+        st.markdown("**P1 – Origin**")
+        st.caption("Any point with known x and y. It need not be (0, 0).")
+        x0 = st.number_input(
+            "P1 Origin – x value", value=1.0 if xlog else 0.0, format="%g", key=f"x0_{xlog}"
+        )
+        y0 = st.number_input(
+            "P1 Origin – y value", value=1.0 if ylog else 0.0, format="%g", key=f"y0_{ylog}"
+        )
+        st.markdown("**P2 – X-axis point**")
+        st.caption("On the same horizontal line as P1, so its y value equals P1's.")
+        x1 = st.number_input(
+            "P2 X-axis point – x value", value=10.0 if xlog else 1.0, format="%g", key=f"x1_{xlog}"
+        )
+        st.markdown("**P3 – Y-axis point**")
+        st.caption("On the same vertical line as P1, so its x value equals P1's.")
+        y2 = st.number_input(
+            "P3 Y-axis point – y value", value=10.0 if ylog else 1.0, format="%g", key=f"y2_{ylog}"
+        )
+        st.button("Undo last calibration point", on_click=cb_undo_cal, disabled=not ss.cal)
+        st.button("Restart calibration", on_click=cb_reset_cal, disabled=not ss.cal)
 
     st.header("4. Datasets")
-    ss.active_idx = min(ss.active_idx, len(ss.datasets) - 1)
-    st.selectbox(
-        "Active dataset (new points are added to this one)",
-        options=list(range(len(ss.datasets))),
-        format_func=lambda i: f"{SYMBOLS[ss.datasets[i]['shape']]} {ss.datasets[i]['name']}",
-        key="active_idx",
-    )
-    ds = ss.datasets[ss.active_idx]
-    ds["name"] = st.text_input("Name of active dataset", value=ds["name"], key=f"name_{ds['id']}")
-    st.write(
-        f"Marker: {SHAPES[ds['shape']]} {SYMBOLS[ds['shape']]}. "
-        f"Points so far: {len(ds['points'])}."
-    )
-    st.button("Undo last point", on_click=cb_undo, disabled=not ds["points"])
-    st.button("Remove all points from this dataset", on_click=cb_clear_points, disabled=not ds["points"])
-    st.button("Delete this dataset", on_click=cb_delete_dataset)
+    ss.active_idx = max(0, min(ss.active_idx, len(ss.datasets) - 1))
+    for i, d in enumerate(ss.datasets):
+        is_active = i == ss.active_idx
+        n = len(d["points"])
+        title = (
+            f"{SYMBOLS[d['shape']]} {d['name']} – {n} point{'s' if n != 1 else ''}"
+            + (" (active)" if is_active else "")
+        )
+        with st.expander(title, expanded=is_active):
+            d["name"] = st.text_input("Dataset name", value=d["name"], key=f"name_{d['id']}")
+            st.write(f"Marker: {SHAPES[d['shape']]} {SYMBOLS[d['shape']]}")
+            if is_active:
+                st.write("This dataset receives new points.")
+            else:
+                st.button(
+                    "Add points to this dataset",
+                    key=f"sel_{d['id']}",
+                    on_click=cb_select_dataset,
+                    args=(i,),
+                )
+            st.button("Undo last point", key=f"undo_{d['id']}", on_click=cb_undo, args=(i,), disabled=not d["points"])
+            st.button("Remove all points", key=f"clr_{d['id']}", on_click=cb_clear_points, args=(i,), disabled=not d["points"])
+            st.button("Delete dataset", key=f"del_{d['id']}", on_click=cb_delete_dataset, args=(i,))
 
+    ds = ss.datasets[ss.active_idx]
     st.text_input("Name for a new dataset (optional)", key="new_ds_name")
     st.button("Add new dataset", on_click=cb_add_dataset)
-
-    st.header("5. Zoom")
-    zoom = st.slider("Zoom level (1 = whole image)", 1.0, 10.0, 1.0, 0.5)
-    pan_x = pan_y = 50
-    if zoom > 1:
-        pan_x = st.slider("Move view left / right (%)", 0, 100, 50)
-        pan_y = st.slider("Move view up / down (%)", 0, 100, 50)
 
 
 # ----------------------------------------------------------------------------
 # Digitizer tab
 # ----------------------------------------------------------------------------
-def legend_markdown(calib):
+def step_tracker(cur_step):
+    steps = ["Upload", "Calibrate", "Add points", "Download"]
+    parts = []
+    for i, s in enumerate(steps):
+        if i < cur_step:
+            parts.append(f"{i + 1}. {s} (done)")
+        elif i == cur_step:
+            parts.append(f"**{i + 1}. {s} (now)**")
+        else:
+            parts.append(f"{i + 1}. {s}")
+    st.markdown("  →  ".join(parts))
+
+
+def legend_markdown():
     lines = []
     for i, d in enumerate(ss.datasets):
         chip = (
             f"<span style='background:#ffffff;color:{d['color']};border:1px solid #767676;"
             f"border-radius:4px;padding:0 6px;font-size:1.1em'>{SYMBOLS[d['shape']]}</span>"
         )
-        active = " (active: receives new points)" if i == ss.active_idx else ""
+        active = " – active" if i == ss.active_idx else ""
         n = len(d["points"])
         lines.append(
-            f"- {chip} **{html.escape(d['name'])}** – {SHAPES[d['shape']]} marker, "
+            f"- {chip} **{html.escape(d['name'])}**: {SHAPES[d['shape']]} marker, "
             f"{n} point{'s' if n != 1 else ''}{active}"
         )
     return "\n".join(lines)
@@ -433,7 +764,8 @@ def build_csv(calib):
 def render_digitizer():
     img = ss.image
     if img is None:
-        st.info("Upload an image using the sidebar (section 1) to get started.")
+        step_tracker(0)
+        st.info("Step 1: upload a graph image using the sidebar.")
         return
 
     W, H = img.size
@@ -448,85 +780,129 @@ def render_digitizer():
             calib = c
         else:
             cal_error = (
-                "The three calibration points lie on one straight line. "
-                "Choose 'Restart calibration' in the sidebar and select three points "
-                "that form a corner shape (an L)."
+                "P1, P2 and P3 lie on one straight line. Choose 'Restart calibration' "
+                "in the sidebar and select three points that form a corner (an L shape)."
             )
+    total = sum(len(d["points"]) for d in ss.datasets)
 
-    # --- Status / instructions (plain text, not colour-only) ---
-    st.subheader("Instructions")
+    # --- Progress and the one instruction that matters right now ---
+    if calib is None:
+        step_tracker(1)
+    elif total == 0:
+        step_tracker(2)
+    else:
+        step_tracker(3)
+
     if len(ss.cal) < 3:
-        n = len(ss.cal) + 1
+        n = len(ss.cal)
         st.info(
-            f"Calibration step {n} of 3: select **Point {n} – {CAL_LABELS[n - 1]}** on the "
-            f"image below. For a rotated scan, follow the tilted axis or gridline. "
-            f"(No mouse? Use 'Add points without a mouse' further down this tab.)"
+            f"Step 2 – Calibrate: select **{CAL_NAME[n]} ({CAL_ROLE[n]})** on the image. "
+            f"{n} of 3 selected. On a rotated scan, follow the tilted axis."
         )
     elif cal_error:
         st.error(f"Calibration problem: {cal_error}")
+    elif total == 0:
+        st.success(
+            f"Calibrated. Step 3 – Add points: select points on the curve. "
+            f"They go to the active dataset: **{ds['name']}**."
+        )
     else:
         st.success(
-            f"Calibration complete. Select points on the image to add them to the active "
-            f"dataset: {ds['name']}."
+            f"Adding points to **{ds['name']}**. Change dataset or download when you are done."
         )
 
-    # --- Calibration summary (text equivalent of the markers) ---
-    pixel_txt = [
-        f"column {ss.cal[i][0]:.0f}, row {ss.cal[i][1]:.0f}" if i < len(ss.cal) else "not selected yet"
-        for i in range(3)
-    ]
-    cal_df = pd.DataFrame(
-        {
-            "Point": ["Point 1", "Point 2", "Point 3"],
-            "Role": CAL_LABELS,
-            "Selected at (image pixels)": pixel_txt,
-            f"Value you entered ({xl}, {yl})": [
-                f"{xl} = {x0:g}, {yl} = {y0:g}",
-                f"{xl} = {x1:g}, {yl} = {y0:g} (same {yl} as Point 1)",
-                f"{xl} = {x0:g} (same as Point 1), {yl} = {y2:g}",
-            ],
-        }
+    # --- Toolbar: magnifier + numbering ---
+    c1, c2, c3 = st.columns([1.1, 1.3, 1.1])
+    c1.button(
+        "Turn magnifier off" if ss.lens_on else "Turn magnifier on",
+        on_click=cb_toggle_lens,
+        key="lens_btn",
     )
-    st.table(cal_df.set_index("Point"))
+    mag = c2.select_slider(
+        "Magnifier strength",
+        options=[2, 3, 4, 5, 6, 8],
+        value=4,
+        format_func=lambda m: f"{m}×",
+        key="lens_mag",
+    )
+    show_nums = c3.checkbox("Show point numbers", value=True, key="show_nums")
+    st.caption(
+        "Magnifier is ON: a round lens with a crosshair follows the pointer. The spot under the "
+        "crosshair is the spot that gets selected."
+        if ss.lens_on
+        else "Magnifier is OFF. Turn it on for a round lens that follows the pointer."
+    )
 
-    # --- Build the (zoomed) view ---
+    with st.expander("Zoom and pan the whole view"):
+        zoom = st.slider("Zoom level (1 = whole image)", 1.0, 10.0, 1.0, 0.5)
+        pan_x = pan_y = 50
+        if zoom > 1:
+            pan_x = st.slider("Move view left / right (%)", 0, 100, 50)
+            pan_y = st.slider("Move view up / down (%)", 0, 100, 50)
+
+    # --- View geometry ---
     crop_w, crop_h = W / zoom, H / zoom
     left = int(round((W - crop_w) * pan_x / 100))
     top = int(round((H - crop_h) * pan_y / 100))
     right = min(W, left + int(round(crop_w)))
     bottom = min(H, top + int(round(crop_h)))
     cw, ch = right - left, bottom - top
-    scale = DISPLAY_W / cw
+    data_url, vs = view_data_url(img, (left, top, right, bottom))
 
-    view = img.crop((left, top, right, bottom)).resize(
-        (DISPLAY_W, max(1, int(round(ch * scale)))), Image.BICUBIC
-    )
-    draw = ImageDraw.Draw(view)
+    def to_view(px, py):
+        return float((px - left) * vs), float((py - top) * vs)
 
-    def to_disp(px, py):
-        return (px - left) * scale, (py - top) * scale
-
-    for (px, py), label in zip(ss.cal, CAL_SHORT):
-        dx, dy = to_disp(px, py)
-        draw_cal_marker(draw, dx, dy, label)
-
+    # --- Markers sent to the canvas ---
+    markers = []
     for d in ss.datasets:
-        for px, py in d["points"]:
-            dx, dy = to_disp(px, py)
-            if -15 <= dx <= view.width + 15 and -15 <= dy <= view.height + 15:
-                draw_marker(draw, SHAPES[d["shape"]], dx, dy, 6, d["color"])
+        for idx, (px, py) in enumerate(d["points"], start=1):
+            vx, vy = to_view(px, py)
+            markers.append(
+                {"x": vx, "y": vy, "n": idx, "color": d["color"], "shape": SHAPES[d["shape"]]}
+            )
+    cal_vals = [
+        f"({x0:g}, {y0:g})",
+        f"({x1:g}, {y0:g})",
+        f"({x0:g}, {y2:g})",
+    ]
+    cal_marks = []
+    for i, (px, py) in enumerate(ss.cal):
+        vx, vy = to_view(px, py)
+        cal_marks.append({"x": vx, "y": vy, "label": f"{CAL_NAME[i]} {cal_vals[i]}"})
 
-    st.subheader("Graph image")
-    st.caption(
-        f"File: {ss.get('file_name', 'uploaded image')} – {W} × {H} pixels. "
-        f"Zoom {zoom:g}×. Showing columns {left}–{right}, rows {top}–{bottom}."
+    aria = (
+        f"Graph image, {W} by {H} pixels, zoom {zoom:g}x. {len(ss.cal)} of 3 calibration points set. "
+        + " ".join(f"{d['name']}: {len(d['points'])} points." for d in ss.datasets)
     )
-    res = streamlit_image_coordinates(view, key=f"img_{ss.nclicks}_{zoom}_{pan_x}_{pan_y}")
+
+    st.subheader("Image")
+    st.caption(f"{ss.file_name or 'Uploaded image'} – {W} × {H} pixels – zoom {zoom:g}×")
+
+    res = get_lens_component()(
+        image=data_url,
+        display_w=DISPLAY_W,
+        lens_on=bool(ss.lens_on),
+        mag=float(mag),
+        lens_size=LENS_SIZE,
+        markers=markers,
+        cal=cal_marks,
+        show_numbers=bool(show_nums),
+        left=float(left),
+        top=float(top),
+        scale=float(vs),
+        calib=calib.to_json() if calib is not None else None,
+        xlabel=xl,
+        ylabel=yl,
+        aria=aria,
+        key="digitizer_canvas",
+        default=None,
+    )
 
     # --- Handle a selection on the image ---
-    if res is not None:
-        ox = left + res["x"] * cw / res["width"]
-        oy = top + res["y"] * ch / res["height"]
+    if isinstance(res, dict) and res.get("t") != ss.last_t:
+        ss.last_t = res.get("t")
+        ox = left + float(res["fx"]) * cw
+        oy = top + float(res["fy"]) * ch
         if len(ss.cal) < 3:
             ss.cal.append((ox, oy))
             bump()
@@ -538,33 +914,54 @@ def render_digitizer():
         else:
             st.warning("Fix the calibration problem described above before adding points.")
 
-    # --- Legend (text equivalent of marker colours/shapes) ---
+    # --- Calibration summary (text equivalent of P1-P3) ---
+    with st.expander("Calibration summary (P1, P2, P3)"):
+        pixel_txt = [
+            f"column {ss.cal[i][0]:.0f}, row {ss.cal[i][1]:.0f}" if i < len(ss.cal) else "not selected yet"
+            for i in range(3)
+        ]
+        cal_df = pd.DataFrame(
+            {
+                "Point": CAL_NAME,
+                "Role": CAL_ROLE,
+                "Selected at (image pixels)": pixel_txt,
+                f"Typed value ({xl}, {yl})": cal_vals,
+            }
+        )
+        st.table(cal_df.set_index("Point"))
+
+    # --- Legend ---
     st.subheader("Legend")
-    st.markdown(legend_markdown(calib), unsafe_allow_html=True)
+    st.markdown(legend_markdown(), unsafe_allow_html=True)
 
     # --- Live editable table ---
-    st.subheader(f"Data table for {ds['name']}")
+    st.subheader(f"Data: {ds['name']}")
     if calib is None:
-        st.write("Complete calibration to see data values here.")
+        st.write("Finish calibration to see data values here.")
     else:
         st.caption(
-            "You can edit any value, add a row, or delete a row. "
-            "The markers on the graph update automatically."
+            "Point numbers match the numbers on the image. Edit a value, add a row or delete a row "
+            "and the markers update."
         )
         pts = [calib.to_data(px, py) for px, py in ds["points"]]
-        df = pd.DataFrame(np.array(pts, dtype=float).reshape(-1, 2), columns=["x", "y"])
+        arr = np.array(pts, dtype=float).reshape(-1, 2)
+        df = pd.DataFrame({"n": np.arange(1, len(arr) + 1, dtype=float), "x": arr[:, 0], "y": arr[:, 1]})
         edited = st.data_editor(
             df,
             num_rows="dynamic",
+            disabled=["n"],
+            hide_index=True,
             key=f"ed_{ds['id']}_{ss.nclicks}",
             column_config={
+                "n": st.column_config.NumberColumn("Point #", format="%d"),
                 "x": st.column_config.NumberColumn(xl, format="%.6g"),
                 "y": st.column_config.NumberColumn(yl, format="%.6g"),
             },
         )
-        clean = edited.dropna()
-        changed = clean.shape != df.shape or (
-            len(df) > 0 and not np.allclose(clean.values, df.values, rtol=1e-9, atol=0)
+        base = df[["x", "y"]]
+        clean = edited[["x", "y"]].dropna()
+        changed = clean.shape != base.shape or (
+            len(base) > 0 and not np.allclose(clean.values, base.values, rtol=1e-9, atol=0)
         )
         if changed:
             new_px = []
@@ -576,29 +973,21 @@ def render_digitizer():
             bump()
             st.rerun()
 
-    # --- Mouse-free alternatives ---
-    with st.expander("Add points without a mouse (keyboard-friendly alternative)"):
-        st.write(
-            "Selecting a spot on the image needs a pointing device. These fields do the same "
-            "jobs using typed numbers only."
-        )
+    # --- Typed alternatives ---
+    with st.expander("Enter points by typing numbers (no pointer needed)"):
         st.markdown("#### A. Set a calibration point by pixel position")
         st.caption(
-            "Pixel positions are measured in the original image: column from the left edge, "
-            "row from the top edge. Set the points in order: 1, then 2, then 3."
+            "Column counts from the left edge of the original image, row from the top edge. "
+            "Set P1, then P2, then P3."
         )
         kp = st.selectbox(
-            "Calibration point to set",
+            "Calibration point",
             [1, 2, 3],
-            format_func=lambda n: f"Point {n}: {CAL_LABELS[n - 1]}",
+            format_func=lambda n: f"{CAL_NAME[n - 1]} – {CAL_ROLE[n - 1]}",
             key="kb_cal_pt",
         )
-        kx = st.number_input(
-            f"Pixel column (0 to {W - 1})", min_value=0, max_value=W - 1, value=0, step=1, key="kb_px"
-        )
-        ky = st.number_input(
-            f"Pixel row (0 to {H - 1})", min_value=0, max_value=H - 1, value=0, step=1, key="kb_py"
-        )
+        kx = st.number_input(f"Pixel column (0 to {W - 1})", min_value=0, max_value=W - 1, value=0, step=1, key="kb_px")
+        ky = st.number_input(f"Pixel row (0 to {H - 1})", min_value=0, max_value=H - 1, value=0, step=1, key="kb_py")
         if st.button("Set this calibration point", key="kb_set_cal"):
             i = kp - 1
             if i < len(ss.cal):
@@ -610,14 +999,14 @@ def render_digitizer():
                 bump()
                 st.rerun()
             else:
-                st.error(f"Set Point {len(ss.cal) + 1} first, then continue in order.")
+                st.error(f"Set {CAL_NAME[len(ss.cal)]} first, then continue in order.")
 
         st.markdown("#### B. Add a data point by its values")
-        nx = st.number_input(f"{xl} value of the new point", value=0.0, format="%g", key="kb_nx")
-        ny = st.number_input(f"{yl} value of the new point", value=0.0, format="%g", key="kb_ny")
+        nx = st.number_input(f"{xl} value", value=0.0, format="%g", key="kb_nx")
+        ny = st.number_input(f"{yl} value", value=0.0, format="%g", key="kb_ny")
         if st.button("Add this point to the active dataset", key="kb_add"):
             if calib is None:
-                st.error("Complete calibration first (see Instructions at the top of this tab).")
+                st.error("Finish calibration first.")
             elif (xlog and nx <= 0) or (ylog and ny <= 0):
                 st.error("Values must be greater than 0 on a log axis.")
             else:
@@ -627,9 +1016,8 @@ def render_digitizer():
 
     # --- Download ---
     st.subheader("Download")
-    total = sum(len(d["points"]) for d in ss.datasets)
     if calib is None or total == 0:
-        st.write("The download becomes available once calibration is complete and at least one point exists.")
+        st.write("Available once calibration is finished and at least one point exists.")
     st.download_button(
         "Download CSV file",
         data=build_csv(calib),
@@ -643,200 +1031,176 @@ def render_digitizer():
 # Help tab
 # ----------------------------------------------------------------------------
 def render_help():
-    st.header("Help and FAQ")
+    st.header("Help")
 
     st.subheader("Quick start")
     st.markdown(
         """
-1. **Upload** your graph image (sidebar, section 1).
-2. **Name your axes** and choose **Linear** or **Log** for each (sidebar, section 2).
-3. **Calibrate:** select 3 points on the image, then type their true values (sidebar, section 3).
-4. **Digitize:** select points along your curve. Use **Add new dataset** for more lines.
-5. **Check and fix** points in the data table, then **Download CSV file**.
+1. **Upload** a graph image (sidebar, step 1).
+2. **Name the axes** and pick Linear or Log (sidebar, step 2).
+3. **Calibrate:** select **P1, P2, P3** on the image, then type their values (sidebar, step 3).
+4. **Add points:** select points on the curve. Use *Add new dataset* for more lines.
+5. **Download CSV file** at the bottom of the Digitizer tab.
 """
     )
 
-    st.subheader("Step-by-step guide")
-
-    st.markdown("#### Step 1 – Upload")
-    st.markdown(
-        "Use the upload field in the sidebar. PNG, JPG, GIF, TIFF and BMP files work, in "
-        "colour or greyscale. For multi-page TIFF or animated GIF files only the first page "
-        "or frame is used."
-    )
-
-    st.markdown("#### Step 2 – Name the axes and choose the scales")
-    st.markdown(
-        "Type the names you want in the CSV (for example *Year* and *Sales*). Choose **Log** for "
-        "an axis only if its tick labels go up by powers (1, 10, 100…) with equal spacing. "
-        "Choose Log for just one axis for a semi-log plot."
-    )
-
-    st.markdown("#### Step 3 – Calibrate (this sets the scale)")
+    st.subheader("How the sidebar is organised")
     st.markdown(
         """
-The app needs three reference points to learn how image positions map to graph values:
+- **Step 3 – Calibration** is one tier holding P1, P2 and P3.
+- **Step 4 – Datasets** has one tier (expander) per dataset. Open a tier to rename it, make it the
+  active dataset, undo points, remove all its points, or delete it.
+- The tier marked **(active)** receives every new point you select.
+"""
+    )
 
-| Point | Where to select it | What to type in the sidebar |
+    st.subheader("Calibrating (sets the scale)")
+    st.markdown(
+        """
+| Point | Where to select it | Type in the sidebar |
 |---|---|---|
-| **Point 1 – Origin** | Any spot where you know both the x and y values, ideally a corner of the plot area | Its x value and its y value |
-| **Point 2 – X-axis point** | On the same horizontal line as Point 1, far to one side | Its x value (its y value is the same as Point 1's) |
-| **Point 3 – Y-axis point** | On the same vertical line as Point 1, far above or below | Its y value (its x value is the same as Point 1's) |
+| **P1 – Origin** | Any spot with known x and y, such as a corner of the plot | P1 x value and P1 y value |
+| **P2 – X-axis point** | Same horizontal line as P1, far to one side | P2 x value (y equals P1's) |
+| **P3 – Y-axis point** | Same vertical line as P1, far above or below | P3 y value (x equals P1's) |
 
-Points are selected in order. The instructions at the top of the Digitizer tab always say which
-one is next. The table under the instructions confirms what you selected and what values the
-app is using. If a point lands in the wrong spot, use **Undo last calibration point** or
-**Restart calibration** in the sidebar.
-
-**Tips for an accurate scale**
-- Choose points that are far apart; small selection errors then matter less.
-- Use the **Zoom level** and **Move view** controls to place each point precisely.
-- Use gridline crossings or tick marks, not the text of the labels.
+The image shows each point as a crosshair labelled with the same name and the values you typed,
+for example **P2 (2018, 30)**. If the label is wrong, fix the number in the sidebar. If the point
+is in the wrong place, use *Undo last calibration point* or *Restart calibration*.
 """
     )
 
-    st.markdown("#### Step 4 – Digitize data points")
-    st.markdown(
-        "Select the dataset you want in **Active dataset**, then select points on the curve in "
-        "the image. Each dataset has its own colour **and** marker shape, listed in the Legend. "
-        "Use **Add new dataset** for another line and **Delete this dataset** to remove one."
-    )
-
-    st.markdown("#### Step 5 – Review and edit")
-    st.markdown(
-        "The data table shows the values of the active dataset. Edit a number, add a row or delete "
-        "a row, and the marker on the image moves to match. **Undo last point** removes the most "
-        "recent point."
-    )
-
-    st.markdown("#### Step 6 – Download")
-    st.markdown(
-        "**Download CSV file** saves every dataset. Row 1 has the dataset names, row 2 has your "
-        "x and y axis names, and the following rows have the values."
-    )
-
-    st.subheader("Worked example: a line chart with years and 30–70")
+    st.subheader("Magnifier")
     st.markdown(
         """
-Suppose the x-axis shows years 2011 to 2018 (one gridline per year) and the y-axis shows 30 to 70
-in steps of 10.
+Press **Turn magnifier on** above the image. A round lens with a crosshair then follows your pointer and
+shows a magnified view. **The spot under the crosshair is exactly the spot that is selected.**
 
-- Axis names: *Year* and *Value*. Both scales: **Linear**.
-- **Point 1:** where the 2011 gridline crosses the 30 gridline. Type x = 2011, y = 30.
-- **Point 2:** where the 2018 gridline crosses the 30 gridline. Type x = 2018.
-- **Point 3:** where the 2011 gridline crosses the 70 gridline. Type y = 70.
-
-Now one gridline step equals one year across and 10 units up, automatically.
+- **Mouse:** move to aim, then click.
+- **Touch screen:** press and drag (the lens sits above your finger), then lift to select.
+- **Keyboard:** Tab to the image, move the crosshair with the arrow keys (Shift = bigger steps),
+  press Enter to select.
+- **Magnifier strength** changes how much the lens magnifies (2× to 8×).
+- Under the image, the pointer's pixel position, and its x and y values once calibrated, update live.
+- *Zoom and pan the whole view* enlarges the full image if you want a bigger picture.
 """
     )
 
-    st.subheader("Rotated scans")
+    st.subheader("Point labels")
     st.markdown(
-        "No separate rotation step is needed. Select the three calibration points along the "
-        "tilted axes or gridlines, exactly as they appear. The app uses the direction of those "
-        "lines to correct for the tilt. Very large tilts or mirrored images are better fixed in "
-        "an image editor first."
+        """
+- Calibration points are labelled **P1, P2, P3** with their typed values.
+- Data points are numbered **1, 2, 3…** within their dataset, matching the **Point #** column of the
+  data table. Untick *Show point numbers* if the image gets crowded.
+- Each dataset has its own colour **and** marker shape, listed in the Legend.
+"""
     )
 
-    st.subheader("Log axes")
+    st.subheader("Worked example")
     st.markdown(
-        "On a log axis all calibration values on that axis must be greater than 0, and so must any "
-        "value you type into the table. Use gridline crossings such as 1, 10, 100 as your "
-        "calibration values. The app places values by their position between the gridlines "
-        "on a logarithmic scale."
+        """
+x-axis shows years 2011 to 2018 (one gridline each) and the y-axis shows 30 to 70.
+
+- Axis names *Year* and *Value*, both **Linear**.
+- **P1:** where the 2011 gridline crosses the 30 gridline. Type x = 2011, y = 30.
+- **P2:** where the 2018 gridline crosses the 30 gridline. Type x = 2018.
+- **P3:** where the 2011 gridline crosses the 70 gridline. Type y = 70.
+
+Now one gridline step is one year across and 10 units up.
+"""
     )
 
-    st.subheader("Frequently asked questions")
+    st.subheader("Rotated scans and log axes")
+    st.markdown(
+        """
+**Rotated:** select P1–P3 along the tilted axes or gridlines exactly as they appear. The app uses
+their direction to correct the tilt. For very large tilts or mirrored images, fix the image in an
+editor first.
 
-    with st.expander("The Download button is greyed out. Why?"):
+**Log axes:** pick *Log* for that axis. Calibration values on a log axis, and any value you type
+into the table, must be greater than 0. Use gridline crossings such as 1, 10, 100.
+"""
+    )
+
+    st.subheader("FAQ")
+    with st.expander("The Download button is greyed out."):
         st.write(
-            "Downloads need two things: a finished calibration (three points selected and valid "
-            "values entered) and at least one data point. A message above the button says "
-            "which is missing."
+            "It needs finished calibration (P1–P3 selected, valid values typed) and at least one "
+            "data point. A note above the button says which is missing."
         )
-    with st.expander("My values look wrong. What should I check?"):
+    with st.expander("My values look wrong."):
         st.write(
-            "1. Check the table under Instructions: are the typed values the ones the graph shows "
-            "at those points? 2. Is each axis set to the right scale (Linear or Log)? "
-            "3. Are Points 2 and 3 really on the same horizontal and vertical lines as Point 1? "
-            "4. Restart calibration and use zoom to place the points more precisely."
+            "Check the Calibration summary: are the typed values what the graph shows at those "
+            "points? Check each axis is Linear or Log correctly, and that P2 and P3 really sit on "
+            "the same horizontal and vertical lines as P1. Then restart calibration and use the "
+            "magnifier to place each point precisely."
         )
     with st.expander("Does the origin have to be (0, 0)?"):
         st.write(
-            "No. Point 1 can be any spot where you know both values, such as the crossing of two "
-            "gridlines. This is essential for log axes, which have no zero."
+            "No. P1 can be any point with known values, such as two gridlines crossing. This is "
+            "required for log axes, which have no zero."
         )
-    with st.expander("Can Point 2 or Point 3 be any point on the graph?"):
+    with st.expander("I selected the wrong spot."):
         st.write(
-            "They must lie on the same horizontal line (Point 2) and the same vertical line "
-            "(Point 3) as Point 1, because the app assumes Point 2 shares Point 1's y value and "
-            "Point 3 shares Point 1's x value. On a rotated image, follow the tilted lines."
+            "For calibration use *Undo last calibration point*. For data use *Undo last point* in "
+            "the dataset's sidebar tier, or edit or delete the row in the data table."
         )
-    with st.expander("I clicked in the wrong place. How do I fix it?"):
+    with st.expander("I changed the calibration values after adding points."):
         st.write(
-            "During calibration, use **Undo last calibration point**. For data, use **Undo last "
-            "point**, or fix or delete the row in the data table."
+            "Points are remembered by their position on the image, so data values update to match "
+            "the new calibration."
         )
-    with st.expander("What happens if I change the calibration values after adding points?"):
+    with st.expander("How do I digitize several lines?"):
         st.write(
-            "Points are remembered by their position on the image, so the data values update "
-            "automatically to match the new calibration."
+            "Press *Add new dataset* in the sidebar, name it, and select its points. Open any dataset's "
+            "tier and press *Add points to this dataset* to switch back to it."
         )
-    with st.expander("Can I digitize more than one line from the same image?"):
+    with st.expander("The magnifier does not appear."):
         st.write(
-            "Yes. Use **Add new dataset**, name it, and add points. Choose which dataset receives "
-            "points with **Active dataset**. Each dataset has its own colour and marker shape."
+            "Press *Turn magnifier on*, then move the pointer over the image. On a touch screen, "
+            "press and hold on the image."
         )
     with st.expander("What does the CSV look like?"):
         st.code(
             "Dataset 1,,Dataset 2,\nYear,Value,Year,Value\n2011,30,2012,41\n2012,40,2013,44",
             language="text",
         )
-        st.write(
-            "Datasets with fewer points leave blank cells at the bottom of their columns."
-        )
+        st.write("Datasets with fewer points leave blank cells at the bottom of their columns.")
     with st.expander("Is my work saved?"):
         st.write(
-            "Only for your current browser session. Refreshing the page or closing it clears "
-            "everything, so download your CSV before you leave."
+            "Only for your current browser session. Refreshing or closing the page clears it, so "
+            "download your CSV before you leave."
         )
-    with st.expander("Is my image uploaded to anyone?"):
+    with st.expander("Which file types work?"):
         st.write(
-            "The image is processed by this app while you use it and is not kept after your "
-            "session ends."
-        )
-    with st.expander("Which file types and sizes work?"):
-        st.write(
-            "PNG, JPG, GIF, TIFF and BMP. Very large images may load slowly; if so, reduce the "
-            "image size in an image editor first."
+            "PNG, JPG, GIF, TIFF and BMP, in colour or greyscale. Multi-page TIFF and animated GIF "
+            "files use the first page or frame."
         )
 
     st.subheader("Accessibility")
     st.markdown(
         """
-This app is designed to meet **WCAG 2.2 level AA** where it is within the app's control:
+Designed to meet **WCAG 2.2 level AA** where the app controls it:
 
-- **Not by colour alone:** each dataset has a different marker shape and a text legend, as well as a colour.
-- **Contrast:** dataset colours were chosen for at least 3:1 contrast against white, and markers have
-  white and black outlines so they stay visible on any image.
-- **Labels and instructions:** every control has a visible text label, and error messages explain how
-  to fix the problem.
-- **Keyboard and no-mouse use:** the sidebar controls, tables and buttons work with the keyboard. The
-  expander "Add points without a mouse" lets you set calibration points and add data points by typing numbers.
-- **Text equivalents:** the calibration summary table, the legend and the data table give the same information
-  as the markers on the image.
+- **Not by colour alone:** datasets differ by marker shape and appear in a text legend.
+- **Contrast:** dataset colours have at least 3:1 contrast on white; markers have white and black
+  outlines so they show on any image; label boxes are black text on white.
+- **Labels:** every control has a visible text label; messages say how to fix problems.
+- **Keyboard:** the sidebar, tables and buttons work by keyboard. The image can be focused with Tab
+  and operated with arrow keys and Enter. There is also a typed-numbers alternative.
+- **Text equivalents:** the calibration summary, legend, data table and live pointer readout give
+  the same information as the image.
 
-**Known limitations:** selecting a spot directly on the image needs a pointing device, so use the
-keyboard alternative if you cannot. The app is built on Streamlit, whose built-in widgets set some accessibility
-behaviour. If you find a barrier, please tell the webapp admin so it can be fixed.
+**Known limits:** the app is built on Streamlit, whose built-in widgets control some accessibility
+behaviour. The image itself is a picture, so a screen reader hears a summary plus the live readout,
+not the graph's visual content. If you find a barrier, please tell the course instructor.
 """
     )
 
 
 # ----------------------------------------------------------------------------
-# Page layout: single page with two tabs
+# Page layout: single page, two tabs
 # ----------------------------------------------------------------------------
-tab_app, tab_help = st.tabs(["Digitizer", "Help and FAQ"])
+tab_app, tab_help = st.tabs(["Digitizer", "Help"])
 with tab_app:
     render_digitizer()
 with tab_help:
