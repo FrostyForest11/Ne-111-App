@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 st.set_page_config(page_title="Plot Digitizer", layout="wide")
 
@@ -56,6 +56,103 @@ CAL_ROLE = ["Origin", "X-axis point", "Y-axis point"]
 CAL_NAME = ["P1", "P2", "P3"]
 
 ss = st.session_state
+
+# ----------------------------------------------------------------------------
+# Built-in example chart (charttest.png): 355 x 312 px line chart.
+# x-axis: years 2011-2018 (one gridline per year); y-axis: 30-70 (gridline every 10).
+# ----------------------------------------------------------------------------
+EXAMPLE_B64 = (
+    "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"
+    "QRAEQRCkB/4PrTcVOFyKXfAAAAAASUVORK5CYII="
+)
+EX_X = {2011: 72.0, 2018: 290.5}   # pixel column of the 2011 and 2018 gridlines
+EX_Y = {30: 207.0, 70: 82.0}       # pixel row of the 30 and 70 gridlines
+
+
+def ex_px(year, value):
+    """Pixel position in the example image of a (year, value) point."""
+    x = EX_X[2011] + (year - 2011) * (EX_X[2018] - EX_X[2011]) / 7
+    y = EX_Y[30] - (value - 30) * (EX_Y[30] - EX_Y[70]) / 40
+    return x, y
+
+
+EX_CAL = [ex_px(2011, 30), ex_px(2018, 30), ex_px(2011, 70)]  # P1, P2, P3
+EX_CAL_TXT = ["(2011, 30)", "(2018, 30)", "(2011, 70)"]
+EX_POINTS = [(2012, 40), (2013, 40), (2014, 50), (2015, 40), (2016, 54), (2018, 70)]
 
 
 # ----------------------------------------------------------------------------
@@ -180,7 +277,21 @@ LENS_HTML = r"""<!DOCTYPE html>
     });
     drawLabel(ctx, label, x, y, maxW, maxH, "#000000", false);
   }
+  function drawGuide(ctx, x, y, label, maxW, maxH) {
+    ctx.setLineDash([]);
+    ctx.lineWidth = 5; ctx.strokeStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(x, y, 11, 0, 2 * Math.PI); ctx.stroke();
+    ctx.lineWidth = 2; ctx.strokeStyle = "#005fcc"; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.arc(x, y, 11, 0, 2 * Math.PI); ctx.stroke();
+    ctx.setLineDash([]);
+    drawLabel(ctx, label, x, y, maxW, maxH, "#005fcc", true);
+  }
   function drawMarkers(ctx, tf, maxW, maxH) {
+    (A.guides || []).forEach(function (g) {
+      const p = tf(g.x, g.y);
+      if (p[0] < -30 || p[1] < -30 || p[0] > maxW + 30 || p[1] > maxH + 30) return;
+      drawGuide(ctx, p[0], p[1], g.label, maxW, maxH);
+    });
     (A.markers || []).forEach(function (m) {
       const p = tf(m.x, m.y);
       if (p[0] < -30 || p[1] < -30 || p[0] > maxW + 30 || p[1] > maxH + 30) return;
@@ -389,7 +500,7 @@ LENS_HTML = r"""<!DOCTYPE html>
 def get_lens_component():
     """Write the embedded component to a folder and declare it."""
     folders = [
-        pathlib.Path(tempfile.gettempdir()) / "plot_digitizer_lens_v3",
+        pathlib.Path(tempfile.gettempdir()) / "plot_digitizer_lens_v4",
         pathlib.Path(__file__).resolve().parent / "_lens_component",
     ]
     for folder in folders:
@@ -438,6 +549,14 @@ def init_state():
     ss.setdefault("new_ds_name", "")
     ss.setdefault("lens_on", False)
     ss.setdefault("last_t", None)
+    ss.setdefault("last_upload", None)
+    ss.setdefault("uploader_n", 0)
+    ss.setdefault("is_example", False)
+    ss.setdefault("show_guides", True)
+    ss.setdefault("xlabel_in", "x")
+    ss.setdefault("ylabel_in", "y")
+    ss.setdefault("xscale", "Linear")
+    ss.setdefault("yscale", "Linear")
     if not ss.datasets:
         new_dataset()
 
@@ -499,6 +618,22 @@ def cb_undo_cal():
 
 def cb_toggle_lens():
     ss.lens_on = not ss.lens_on
+
+
+def cb_load_example():
+    """Load the built-in chart and pre-fill the axis names, scales and typed values."""
+    ss.image = load_image(io.BytesIO(base64.b64decode(EXAMPLE_B64)))
+    ss.file_id = "example-chart"
+    ss.file_name = "Example chart (charttest.png)"
+    ss.is_example = True
+    ss.show_guides = True
+    ss.last_upload = None
+    ss.uploader_n += 1  # empties the upload box so it cannot overwrite the example
+    ss.xlabel_in, ss.ylabel_in = "Year", "Value"
+    ss.xscale, ss.yscale = "Linear", "Linear"
+    ss["x0_False"], ss["y0_False"] = 2011.0, 30.0
+    ss["x1_False"], ss["y2_False"] = 2018.0, 70.0
+    reset_all()
 
 
 # ----------------------------------------------------------------------------
@@ -618,6 +753,12 @@ class Calibration:
 # ----------------------------------------------------------------------------
 # Start-up
 # ----------------------------------------------------------------------------
+def cal_input(label, key, default):
+    """Number box whose value lives in session state (so the example can fill it in)."""
+    ss.setdefault(key, float(default))
+    return st.number_input(label, key=key, format="%g", step=1.0)
+
+
 init_state()
 
 st.title("Plot Digitizer")
@@ -631,24 +772,29 @@ with st.sidebar:
     up = st.file_uploader(
         "Upload a graph (PNG, JPG, GIF, TIFF, BMP)",
         type=["png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp"],
+        key=f"uploader_{ss.uploader_n}",
     )
+    st.caption("No image handy? Try the built-in example chart.")
+    st.button("Load example chart", on_click=cb_load_example)
     if up is not None:
         fid = f"{up.name}-{up.size}"
-        if fid != ss.file_id:
+        if fid != ss.last_upload:
             try:
                 ss.image = load_image(up)
                 ss.file_id = fid
                 ss.file_name = up.name
+                ss.last_upload = fid
+                ss.is_example = False
                 reset_all()
             except Exception as e:
                 st.error(f"Could not open that image ({e}). Try saving it as PNG or JPG.")
                 ss.image = None
 
     st.header("2. Axes")
-    xlabel = st.text_input("X-axis name", value="x")
-    ylabel = st.text_input("Y-axis name", value="y")
-    xscale = st.radio("X-axis scale", ["Linear", "Log"], horizontal=True)
-    yscale = st.radio("Y-axis scale", ["Linear", "Log"], horizontal=True)
+    xlabel = st.text_input("X-axis name", key="xlabel_in")
+    ylabel = st.text_input("Y-axis name", key="ylabel_in")
+    xscale = st.radio("X-axis scale", ["Linear", "Log"], horizontal=True, key="xscale")
+    yscale = st.radio("Y-axis scale", ["Linear", "Log"], horizontal=True, key="yscale")
     xlog, ylog = xscale == "Log", yscale == "Log"
 
     st.header("3. Calibration")
@@ -659,22 +805,14 @@ with st.sidebar:
         )
         st.markdown("**P1 – Origin**")
         st.caption("Any point with known x and y. It need not be (0, 0).")
-        x0 = st.number_input(
-            "P1 Origin – x value", value=1.0 if xlog else 0.0, format="%g", key=f"x0_{xlog}"
-        )
-        y0 = st.number_input(
-            "P1 Origin – y value", value=1.0 if ylog else 0.0, format="%g", key=f"y0_{ylog}"
-        )
+        x0 = cal_input("P1 Origin – x value", f"x0_{xlog}", 1.0 if xlog else 0.0)
+        y0 = cal_input("P1 Origin – y value", f"y0_{ylog}", 1.0 if ylog else 0.0)
         st.markdown("**P2 – X-axis point**")
         st.caption("On the same horizontal line as P1, so its y value equals P1's.")
-        x1 = st.number_input(
-            "P2 X-axis point – x value", value=10.0 if xlog else 1.0, format="%g", key=f"x1_{xlog}"
-        )
+        x1 = cal_input("P2 X-axis point – x value", f"x1_{xlog}", 10.0 if xlog else 1.0)
         st.markdown("**P3 – Y-axis point**")
         st.caption("On the same vertical line as P1, so its x value equals P1's.")
-        y2 = st.number_input(
-            "P3 Y-axis point – y value", value=10.0 if ylog else 1.0, format="%g", key=f"y2_{ylog}"
-        )
+        y2 = cal_input("P3 Y-axis point – y value", f"y2_{ylog}", 10.0 if ylog else 1.0)
         st.button("Undo last calibration point", on_click=cb_undo_cal, disabled=not ss.cal)
         st.button("Restart calibration", on_click=cb_reset_cal, disabled=not ss.cal)
 
@@ -832,6 +970,13 @@ def render_digitizer():
         if ss.lens_on
         else "Magnifier is OFF. Turn it on for a round lens that follows the pointer."
     )
+    if ss.is_example:
+        st.checkbox("Show example guide targets (dashed blue rings)", key="show_guides")
+        if ss.show_guides:
+            st.caption(
+                "Example chart loaded. Select the centre of each dashed blue ring, in order. "
+                "The rings disappear as you place the points."
+            )
 
     with st.expander("Zoom and pan the whole view"):
         zoom = st.slider("Zoom level (1 = whole image)", 1.0, 10.0, 1.0, 0.5)
@@ -870,6 +1015,18 @@ def render_digitizer():
         vx, vy = to_view(px, py)
         cal_marks.append({"x": vx, "y": vy, "label": f"{CAL_NAME[i]} {cal_vals[i]}"})
 
+    guides = []
+    if ss.is_example and ss.show_guides:
+        if len(ss.cal) < 3:
+            for i in range(len(ss.cal), 3):
+                gx, gy = to_view(*EX_CAL[i])
+                guides.append({"x": gx, "y": gy, "label": f"{CAL_NAME[i]} here {EX_CAL_TXT[i]}"})
+        elif calib is not None:
+            for n in range(len(ds["points"]) + 1, len(EX_POINTS) + 1):
+                yr, val = EX_POINTS[n - 1]
+                gx, gy = to_view(*ex_px(yr, val))
+                guides.append({"x": gx, "y": gy, "label": f"Point {n} ({yr}, {val})"})
+
     aria = (
         f"Graph image, {W} by {H} pixels, zoom {zoom:g}x. {len(ss.cal)} of 3 calibration points set. "
         + " ".join(f"{d['name']}: {len(d['points'])} points." for d in ss.datasets)
@@ -886,6 +1043,7 @@ def render_digitizer():
         lens_size=LENS_SIZE,
         markers=markers,
         cal=cal_marks,
+        guides=guides,
         show_numbers=bool(show_nums),
         left=float(left),
         top=float(top),
@@ -1030,13 +1188,57 @@ def render_digitizer():
 # ----------------------------------------------------------------------------
 # Help tab
 # ----------------------------------------------------------------------------
+@st.cache_data(show_spinner=False)
+def example_guide_png():
+    """The example chart annotated with P1-P3 and the six data points to select."""
+    base = Image.open(io.BytesIO(base64.b64decode(EXAMPLE_B64))).convert("RGB")
+    S = 3
+    img = base.resize((base.width * S, base.height * S), Image.LANCZOS)
+    d = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.load_default(size=20)
+    except TypeError:
+        font = ImageFont.load_default()
+
+    def tag(x, y, text, border, up=False):
+        l, t, r, b = d.textbbox((0, 0), text, font=font)
+        w, h = r - l + 12, b - t + 10
+        bx = x + 14
+        by = y - 14 - h if up else y + 14
+        if bx + w > img.width - 2:
+            bx = x - 14 - w
+        if by + h > img.height - 2:
+            by = y - 14 - h
+        if by < 2:
+            by = y + 14
+        d.rectangle([bx, by, bx + w, by + h], fill="white", outline=border, width=3)
+        d.text((bx + 6 - l, by + 5 - t), text, fill="black", font=font)
+
+    for name, (px, py), txt in zip(CAL_NAME, EX_CAL, EX_CAL_TXT):
+        x, y = px * S, py * S
+        for width, fill in ((7, "white"), (3, "black")):
+            d.line([(x - 18, y), (x + 18, y)], fill=fill, width=width)
+            d.line([(x, y - 18), (x, y + 18)], fill=fill, width=width)
+        tag(x, y, f"{name} {txt}", "black")
+    blue = PALETTE[0]
+    for n, (yr, val) in enumerate(EX_POINTS, start=1):
+        px, py = ex_px(yr, val)
+        x, y = px * S, py * S
+        for rad, fill in ((14, "white"), (11, "black"), (8, blue)):
+            d.ellipse([x - rad, y - rad, x + rad, y + rad], fill=fill)
+        tag(x, y, str(n), blue, up=True)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
 def render_help():
     st.header("Help")
 
     st.subheader("Quick start")
     st.markdown(
         """
-1. **Upload** a graph image (sidebar, step 1).
+1. **Upload** a graph image (sidebar, step 1), or press **Load example chart** to try the app.
 2. **Name the axes** and pick Linear or Log (sidebar, step 2).
 3. **Calibrate:** select **P1, P2, P3** on the image, then type their values (sidebar, step 3).
 4. **Add points:** select points on the curve. Use *Add new dataset* for more lines.
@@ -1095,19 +1297,76 @@ shows a magnified view. **The spot under the crosshair is exactly the spot that 
 """
     )
 
-    st.subheader("Worked example")
+    st.subheader("Worked example: the sample chart")
     st.markdown(
-        """
-x-axis shows years 2011 to 2018 (one gridline each) and the y-axis shows 30 to 70.
-
-- Axis names *Year* and *Value*, both **Linear**.
-- **P1:** where the 2011 gridline crosses the 30 gridline. Type x = 2011, y = 30.
-- **P2:** where the 2018 gridline crosses the 30 gridline. Type x = 2018.
-- **P3:** where the 2011 gridline crosses the 70 gridline. Type y = 70.
-
-Now one gridline step is one year across and 10 units up.
-"""
+        "Press **Load example chart** in the sidebar (step 1), or upload `charttest.png` yourself. "
+        "The chart has years **2011 to 2018** along the x-axis (one gridline per year) and values "
+        "**30 to 70** up the y-axis (one gridline per 10)."
     )
+    st.image(
+        example_guide_png(),
+        caption=(
+            "The sample chart with the points to select. P1, P2 and P3 are the calibration points; "
+            "the blue markers numbered 1 to 6 are the data points."
+        ),
+    )
+
+    st.markdown("#### Step 1 – Upload and set up")
+    st.markdown(
+        "Loading the example fills in the axis names **Year** and **Value**, sets both scales to "
+        "**Linear**, and types the calibration values below for you. If you upload the image "
+        "yourself, enter them by hand."
+    )
+
+    st.markdown("#### Step 2 – Calibrate: select P1, P2, P3 in order")
+    st.table(
+        pd.DataFrame(
+            {
+                "Point": ["P1 – Origin", "P2 – X-axis point", "P3 – Y-axis point"],
+                "Select it where": [
+                    "the 2011 gridline crosses the 30 gridline",
+                    "the 2018 gridline crosses the 30 gridline",
+                    "the 2011 gridline crosses the 70 gridline",
+                ],
+                "Sidebar value": ["x = 2011, y = 30", "x = 2018", "y = 70"],
+            }
+        ).set_index("Point")
+    )
+    st.markdown(
+        "- Use the **vertical gridlines**, not the tilted year labels. Each label sits to the side "
+        "of its gridline.\n"
+        "- P2 is on the same horizontal line as P1 (the 30 line) and P3 is on the same vertical line "
+        "as P1 (the 2011 line). That is why only one value is typed for each.\n"
+        "- Turn the magnifier on to land exactly on each crossing. Each label on the image shows the "
+        "typed value, for example **P2 (2018, 30)**."
+    )
+
+    st.markdown("#### Step 3 – Add points: select the centre of each circle")
+    st.table(
+        pd.DataFrame(
+            {
+                "Point #": list(range(1, len(EX_POINTS) + 1)),
+                "Select the circle at": [f"{yr} gridline" for yr, _ in EX_POINTS],
+                "Year should be about": [yr for yr, _ in EX_POINTS],
+                "Value should be about": [val for _, val in EX_POINTS],
+            }
+        ).set_index("Point #")
+    )
+    st.markdown(
+        "- Point 5 (2016) sits **between** the 50 and 60 lines, at about 54. Its value is judged from "
+        "its position, which is exactly what a digitizer is for.\n"
+        "- 2017 has no circle; the line just passes through, so leave it.\n"
+        "- The line also continues left of 2011 to about 25. Skip it, since the circles are the data."
+    )
+
+    st.markdown("#### Step 4 – Check and download")
+    st.markdown(
+        "Compare the data table with the expected values above; with the magnifier they should agree "
+        "to within about half a unit. The point numbers in the table match the numbers on the image. "
+        "Then press **Download CSV file**. The file starts like this:"
+    )
+    st.code("Dataset 1,\nYear,Value\n2012,40.1\n2013,39.9\n2014,50.2", language="text")
+    st.caption("Your exact numbers will differ slightly from these, depending on where you click.")
 
     st.subheader("Rotated scans and log axes")
     st.markdown(
